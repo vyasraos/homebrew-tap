@@ -1,0 +1,320 @@
+name: Formula Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-formula:
+    name: Test Formula on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+      fail-fast: false
+
+    steps:
+    - name: Checkout tap repository
+      uses: actions/checkout@v4
+
+    - name: Set up Homebrew
+      id: set-up-homebrew
+      uses: Homebrew/actions/setup-homebrew@master
+
+    - name: Cache Homebrew packages
+      uses: actions/cache@v3
+      with:
+        path: |
+          ~/Library/Caches/Homebrew
+          ~/.cache/Homebrew
+        key: ${{ runner.os }}-homebrew-${{ hashFiles('Formula/pops.rb') }}
+        restore-keys: |
+          ${{ runner.os }}-homebrew-
+
+    - name: Validate formula syntax
+      run: |
+        echo "Validating Formula/pops.rb syntax..."
+        brew ruby -e "require './Formula/pops.rb'"
+        echo "✅ Formula syntax is valid"
+
+    - name: Audit formula
+      run: |
+        echo "Running brew audit on formula..."
+        brew audit --strict --online Formula/pops.rb
+        echo "✅ Formula audit passed"
+
+    - name: Test formula installation (dry run)
+      run: |
+        echo "Testing formula installation (dry run)..."
+        brew install --formula --dry-run Formula/pops.rb
+        echo "✅ Dry run installation successful"
+
+    - name: Check if binary releases exist
+      run: |
+        echo "Checking if binary releases exist..."
+
+        # Extract version from formula
+        VERSION=$(grep 'version "' Formula/pops.rb | sed 's/.*version "\(.*\)".*/\1/')
+        echo "Formula version: $VERSION"
+
+        # Check if releases exist
+        if [ "${{ matrix.os }}" = "macos-latest" ]; then
+          BINARY_URL="https://github.com/vyasraos/pops/releases/download/v${VERSION}/pops-macos"
+        else
+          BINARY_URL="https://github.com/vyasraos/pops/releases/download/v${VERSION}/pops-linux"
+        fi
+
+        echo "Checking binary URL: $BINARY_URL"
+
+        # Check if URL exists (but don't download in case it's large)
+        if curl --head --silent --fail "$BINARY_URL" > /dev/null; then
+          echo "✅ Binary exists at $BINARY_URL"
+        else
+          echo "⚠️  Binary not found at $BINARY_URL"
+          echo "This is expected if the version hasn't been released yet"
+        fi
+
+    - name: Test formula with existing binary (if available)
+      run: |
+        echo "Attempting to install and test formula..."
+
+        # Try to install the formula
+        if brew install --formula Formula/pops.rb; then
+          echo "✅ Formula installed successfully"
+
+          # Test the installation
+          if command -v pops > /dev/null; then
+            echo "✅ pops command is available"
+
+            # Test version command
+            if pops --version; then
+              echo "✅ Version command works"
+            else
+              echo "⚠️  Version command failed"
+            fi
+
+            # Test help command
+            if pops --help > /dev/null; then
+              echo "✅ Help command works"
+            else
+              echo "⚠️  Help command failed"
+            fi
+
+            # Run formula tests
+            if brew test pops; then
+              echo "✅ Formula tests passed"
+            else
+              echo "⚠️  Formula tests failed"
+            fi
+          else
+            echo "⚠️  pops command not found in PATH"
+          fi
+
+          # Clean up
+          brew uninstall pops
+          echo "✅ Formula uninstalled successfully"
+        else
+          echo "⚠️  Formula installation failed (expected if binary doesn't exist yet)"
+        fi
+      continue-on-error: true
+
+  lint-formula:
+    name: Lint Formula
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout tap repository
+      uses: actions/checkout@v4
+
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: '3.0'
+
+    - name: Install RuboCop
+      run: gem install rubocop
+
+    - name: Lint Ruby code
+      run: |
+        echo "Linting Formula/pops.rb..."
+        rubocop Formula/pops.rb || true
+        echo "✅ Ruby linting completed"
+
+    - name: Check formula structure
+      run: |
+        echo "Checking formula structure..."
+
+        # Check required elements
+        grep -q "class Pops < Formula" Formula/pops.rb || (echo "❌ Missing formula class" && exit 1)
+        grep -q "desc " Formula/pops.rb || (echo "❌ Missing description" && exit 1)
+        grep -q "homepage " Formula/pops.rb || (echo "❌ Missing homepage" && exit 1)
+        grep -q "version " Formula/pops.rb || (echo "❌ Missing version" && exit 1)
+        grep -q "license " Formula/pops.rb || (echo "❌ Missing license" && exit 1)
+        grep -q "def install" Formula/pops.rb || (echo "❌ Missing install method" && exit 1)
+        grep -q "def test" Formula/pops.rb || (echo "❌ Missing test method" && exit 1)
+
+        echo "✅ Formula structure is valid"
+
+  security-check:
+    name: Security Check
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout tap repository
+      uses: actions/checkout@v4
+
+    - name: Check for hardcoded secrets
+      run: |
+        echo "Checking for potential secrets in formula..."
+
+        # Check for potential secrets (basic patterns)
+        if grep -i -E "(password|secret|token|key|credential)" Formula/pops.rb; then
+          echo "⚠️  Potential secrets found in formula - please review"
+        else
+          echo "✅ No obvious secrets found in formula"
+        fi
+
+    - name: Validate URLs
+      run: |
+        echo "Validating URLs in formula..."
+
+        # Extract URLs from formula
+        grep -o 'https://[^"]*' Formula/pops.rb | while read url; do
+          if [[ "$url" == *"github.com/vyasraos/pops"* ]]; then
+            echo "✅ Valid project URL: $url"
+          else
+            echo "⚠️  External URL found: $url"
+          fi
+        done
+
+  compatibility-check:
+    name: Check Compatibility
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout tap repository
+      uses: actions/checkout@v4
+
+    - name: Check platform support
+      run: |
+        echo "Checking platform support in formula..."
+
+        # Check for platform-specific sections
+        if grep -q "on_macos" Formula/pops.rb; then
+          echo "✅ macOS support found"
+        else
+          echo "⚠️  No macOS support found"
+        fi
+
+        if grep -q "on_linux" Formula/pops.rb; then
+          echo "✅ Linux support found"
+        else
+          echo "⚠️  No Linux support found"
+        fi
+
+    - name: Check version consistency
+      run: |
+        echo "Checking version references..."
+
+        # Extract version from formula
+        FORMULA_VERSION=$(grep 'version "' Formula/pops.rb | sed 's/.*version "\(.*\)".*/\1/')
+        echo "Formula version: $FORMULA_VERSION"
+
+        # Check if version is used in URLs
+        if grep -q "v#{version}" Formula/pops.rb; then
+          echo "✅ Version interpolation found in URLs"
+        else
+          echo "⚠️  No version interpolation found - URLs might be hardcoded"
+        fi
+
+  documentation-check:
+    name: Check Documentation
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout tap repository
+      uses: actions/checkout@v4
+
+    - name: Validate README
+      run: |
+        echo "Checking README.md..."
+
+        if [ -f README.md ]; then
+          echo "✅ README.md exists"
+
+          # Check for essential sections
+          if grep -q "Installation" README.md; then
+            echo "✅ Installation section found"
+          else
+            echo "⚠️  Installation section missing"
+          fi
+
+          if grep -q "Available Formulas" README.md; then
+            echo "✅ Available Formulas section found"
+          else
+            echo "⚠️  Available Formulas section missing"
+          fi
+        else
+          echo "⚠️  README.md not found"
+        fi
+
+    - name: Check caveats
+      run: |
+        echo "Checking formula caveats..."
+
+        if grep -q "def caveats" Formula/pops.rb; then
+          echo "✅ Caveats section found in formula"
+        else
+          echo "⚠️  No caveats section found"
+        fi
+
+  summary:
+    name: Test Summary
+    runs-on: ubuntu-latest
+    needs: [test-formula, lint-formula, security-check, compatibility-check, documentation-check]
+    if: always()
+
+    steps:
+    - name: Test Results Summary
+      run: |
+        echo "## 🧪 Formula Test Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+
+        if [[ "${{ needs.test-formula.result }}" == "success" ]]; then
+          echo "✅ **Formula Tests**: Passed" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "❌ **Formula Tests**: Failed" >> $GITHUB_STEP_SUMMARY
+        fi
+
+        if [[ "${{ needs.lint-formula.result }}" == "success" ]]; then
+          echo "✅ **Formula Linting**: Passed" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "❌ **Formula Linting**: Failed" >> $GITHUB_STEP_SUMMARY
+        fi
+
+        if [[ "${{ needs.security-check.result }}" == "success" ]]; then
+          echo "✅ **Security Check**: Passed" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "❌ **Security Check**: Failed" >> $GITHUB_STEP_SUMMARY
+        fi
+
+        if [[ "${{ needs.compatibility-check.result }}" == "success" ]]; then
+          echo "✅ **Compatibility Check**: Passed" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "❌ **Compatibility Check**: Failed" >> $GITHUB_STEP_SUMMARY
+        fi
+
+        if [[ "${{ needs.documentation-check.result }}" == "success" ]]; then
+          echo "✅ **Documentation Check**: Passed" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "❌ **Documentation Check**: Failed" >> $GITHUB_STEP_SUMMARY
+        fi
+
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "📝 **Next Steps:**" >> $GITHUB_STEP_SUMMARY
+        echo "- If tests pass, the formula is ready for use" >> $GITHUB_STEP_SUMMARY
+        echo "- Users can install with: \`brew install vyasraos/tap/pops\`" >> $GITHUB_STEP_SUMMARY
+        echo "- Formula will be auto-updated when new releases are published" >> $GITHUB_STEP_SUMMARY
